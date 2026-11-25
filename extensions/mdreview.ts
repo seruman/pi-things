@@ -1,4 +1,4 @@
-// `/mdreview <file>` and `/mdreview-last` review Markdown in mdreview, in a Rex floating layer over
+// `/mdreview <file>`, `/mdreview-last` and `/mdreview-pick` review Markdown in mdreview, in a Rex floating layer over
 // this session, and send what the review says to the agent as the next message. The command
 // returns once the layer opens, so the session stays usable while the review is open.
 
@@ -38,8 +38,12 @@ export async function rexFromEnv(env: NodeJS.ProcessEnv, pi: Executor): Promise<
 	return { session: await createRex(pi).blockSession(block), block }
 }
 
-/** The text of the newest assistant message on the branch that finished its turn. */
-export function lastAssistantText(branch: SessionEntry[]): string | undefined {
+export type Reply = { text: string; timestamp: string }
+
+/** The assistant messages on the branch that have text, newest first. */
+export function assistantReplies(branch: SessionEntry[]): Reply[] {
+	const replies: Reply[] = []
+
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i]
 
@@ -50,10 +54,38 @@ export function lastAssistantText(branch: SessionEntry[]): string | undefined {
 			.join("\n")
 			.trim()
 
-		if (text) return text
+		if (text) replies.push({ text, timestamp: entry.timestamp })
 	}
 
-	return undefined
+	return replies
+}
+
+function firstLine(text: string, max: number): string {
+	const line =
+		text
+			.split("\n")
+			.find((l) => l.trim())
+			?.trim() ?? ""
+
+	return line.length > max ? `${line.slice(0, max - 1)}…` : line
+}
+
+/** How the feedback names a reply. An older one is named by how it starts, since the agent
+ * would otherwise take the feedback to be about its latest reply. */
+export function replySubject(replies: Reply[], index: number): string {
+	if (index === 0) return "your last message"
+
+	return `your earlier message that starts "${firstLine(replies[index].text, 80)}"`
+}
+
+/** The picker's options, newest first; the number keeps them distinct. */
+export function replyOptions(replies: Reply[]): string[] {
+	return replies.map((reply, i) => {
+		const at = new Date(reply.timestamp)
+		const time = [at.getHours(), at.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":")
+
+		return `${i + 1}. ${time}  ${firstLine(reply.text, 70)}`
+	})
 }
 
 /** The layer's command: mdreview in the terminal shell. */
@@ -182,7 +214,7 @@ export async function prepare(document: string | undefined, subject: string, tex
 export default function (pi: ExtensionAPI): void {
 	const start = async (
 		ctx: ExtensionCommandContext,
-		make: () => Promise<Review | { refused: string }>,
+		make: () => Promise<Review | { refused: string } | undefined>,
 	): Promise<void> => {
 		let rex: Rex | undefined
 
@@ -201,6 +233,8 @@ export default function (pi: ExtensionAPI): void {
 		}
 
 		const made = await make().catch((error: Error) => ({ refused: error.message }))
+
+		if (!made) return
 
 		if ("refused" in made) {
 			ctx.ui.notify(made.refused, "error")
@@ -244,11 +278,31 @@ export default function (pi: ExtensionAPI): void {
 		description: "Review the agent's last message in mdreview and send the review to the agent",
 		handler: async (_args, ctx) => {
 			await start(ctx, async () => {
-				const text = lastAssistantText(ctx.sessionManager.getBranch())
+				const text = assistantReplies(ctx.sessionManager.getBranch())[0]?.text
 
 				if (!text) return { refused: "No assistant message on this branch" }
 
 				return prepare(undefined, "your last message", text)
+			})
+		},
+	})
+
+	pi.registerCommand("mdreview-pick", {
+		description: "Pick one of the agent's messages to review in mdreview and send the review to the agent",
+		handler: async (_args, ctx) => {
+			await start(ctx, async () => {
+				const replies = assistantReplies(ctx.sessionManager.getBranch())
+
+				if (replies.length === 0) return { refused: "No assistant message on this branch" }
+
+				const options = replyOptions(replies)
+				const picked = await ctx.ui.select("Review which message?", options)
+
+				if (picked === undefined) return undefined
+
+				const index = options.indexOf(picked)
+
+				return prepare(undefined, replySubject(replies, index), replies[index].text)
 			})
 		},
 	})

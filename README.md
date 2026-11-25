@@ -13,7 +13,7 @@ Me just prompting the shit out of LLMs to create things I want in pi.
 - `/goal`
 - [poteto](./extensions/poteto/README.md) — toggle the vendored pstack skill pack and automatic mode instructions
 - `/comment`
-- `/mdreview <file>`, `/mdreview-last` — review a Markdown file or the agent's last message in mdreview in a Rex floating layer; what you send with `:wq` becomes the next message. Runs `mdreview` from `PATH`, or `MDREVIEW_BIN` when set
+- `/mdreview <file>`, `/mdreview-last`, `/mdreview-pick` — review a Markdown file, the agent's last message, or one you pick from the branch in mdreview in a Rex floating layer; what you send with `:wq` becomes the next message. Runs `mdreview` from `PATH`, or `MDREVIEW_BIN` when set
 - skills:
   - [git-hunks](./skills/git-hunks/SKILL.md)
   - [git-wt](./skills/git-wt/SKILL.md)

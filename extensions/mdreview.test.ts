@@ -5,11 +5,13 @@ import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-codin
 import {
 	type Host,
 	type Session,
+	assistantReplies,
 	feedbackMessage,
-	lastAssistantText,
 	newLayerRequest,
 	open,
 	prepare,
+	replyOptions,
+	replySubject,
 	reviewCommand,
 	rexFromEnv,
 } from "./mdreview.ts"
@@ -25,7 +27,7 @@ function message(id: string, message: SessionMessageEntry["message"]): SessionEn
 }
 
 function assistant(text: string): SessionEntry {
-	// SAFETY: lastAssistantText reads only the role and content of an assistant message.
+	// SAFETY: assistantReplies reads only the role and content of an assistant message.
 	return message(text, { role: "assistant", content: [{ type: "text", text }] } as AssistantMessage)
 }
 
@@ -69,9 +71,23 @@ describe("Rex", () => {
 })
 
 describe("what gets reviewed", () => {
-	test("the last message is the newest assistant text, skipping turns without any", () => {
-		expect(lastAssistantText([assistant("first"), user("q"), assistant("second"), user("again")])).toBe("second")
-		expect(lastAssistantText([user("q")])).toBeUndefined()
+	test("replies are the assistant texts newest first, skipping turns without any", () => {
+		const branch = [assistant("first"), user("q"), assistant(""), assistant("second"), user("again")]
+		expect(assistantReplies(branch).map((r) => r.text)).toEqual(["second", "first"])
+		expect(assistantReplies([user("q")])).toEqual([])
+	})
+
+	test("the picker numbers each reply and shows its first line", () => {
+		const options = replyOptions(assistantReplies([assistant("\n# Plan\n\nsteps"), assistant(`${"x".repeat(100)}`)]))
+		expect(options).toHaveLength(2)
+		expect(options[0]).toMatch(new RegExp(`^1\\. \\d\\d:\\d\\d  ${"x".repeat(69)}\u2026$`))
+		expect(options[1]).toMatch(/^2\. \d\d:\d\d  # Plan$/)
+	})
+
+	test("an earlier reply is named by how it starts", () => {
+		const replies = assistantReplies([assistant("\nOld answer\nmore"), assistant("New answer")])
+		expect(replySubject(replies, 0)).toBe("your last message")
+		expect(replySubject(replies, 1)).toBe('your earlier message that starts "Old answer"')
 	})
 
 	test("a file opens by path; the last message goes in on stdin", async () => {
