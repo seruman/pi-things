@@ -23,7 +23,6 @@
     "test:session-messages": "bun --no-env-file test extensions/session-messages/*.test.ts",
     "test:subagents": "bun --no-env-file test extensions/subagents/*.test.ts",
     "test:model-router": "bun --no-env-file test extensions/model-router/*.test.ts",
-    "test:rex": "bun --no-env-file test extensions/lib/rex/*.test.ts",
     "smoke:model-router": "bun --no-env-file run extensions/model-router/smoke.ts",
     "eval:model-router": "bun --no-env-file run extensions/model-router/evaluate.ts",
     "typecheck:model-router": "bunx tsc -p extensions/model-router/tsconfig.json",

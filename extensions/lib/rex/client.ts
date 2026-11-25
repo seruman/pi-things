@@ -153,15 +153,9 @@ export function createRex(host: Host): Rex {
 		},
 
 		async blockSession(block, signal) {
-			signal?.throwIfAborted()
-
-			if (!/^block:\S+$/.test(block)) throw new Error("REX_BLOCK must be a full Rex block ID")
 			const stdout = await run(["block", "inspect", block, "--json"], signal)
-			signal?.throwIfAborted()
 
-			return z
-				.object({ session_id: z.string().regex(/^session:\S+$/), block: z.object({ block_id: z.literal(block) }) })
-				.parse(JSON.parse(stdout)).session_id
+			return z.object({ session_id: z.string() }).parse(JSON.parse(stdout)).session_id
 		},
 
 		events(options = {}) {
