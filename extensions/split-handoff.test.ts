@@ -66,13 +66,14 @@ describe("command arguments", () => {
 })
 
 describe("Rex split launcher", () => {
-	const envKeys = ["REX_SERVER", "REX_BLOCK"] as const
+	const envKeys = ["REX_SERVER", "REX_BLOCK", "REX_SESSION"] as const
 	let originalEnv: (string | undefined)[]
 
 	beforeEach(() => {
 		originalEnv = envKeys.map((key) => process.env[key])
 		process.env.REX_SERVER = "unix:///tmp/rex.sock"
 		process.env.REX_BLOCK = "block:source"
+		process.env.REX_SESSION = "session:stale"
 	})
 
 	afterEach(() => {
@@ -94,45 +95,87 @@ describe("Rex split launcher", () => {
 	})
 
 	test.each([
-		["right", "right"],
-		["left", "left"],
-		["up", "above"],
-		["down", "below"],
-	] as const)("launches %s using Rex direction %s", async (direction, rexDirection) => {
-		const exec = mock(async () => ({ code: 0, stdout: "", stderr: "", killed: false, truncated: false }))
+		["right", "horizontal", "after"],
+		["left", "horizontal", "before"],
+		["up", "vertical", "before"],
+		["down", "vertical", "after"],
+	] as const)("launches %s as a %s split %s the block", async (direction, rexDirection, side) => {
+		const exec = mock(async (_command: string, args: string[]) => ({
+			code: 0,
+			stdout: JSON.stringify(
+				args[0] === "block"
+					? { session_id: "session:source", block: { block_id: "block:source" } }
+					: { anchor_id: "block:source", block_ids: ["block:new"], split_ids: ["split:a"], revision: 4 },
+			),
+			stderr: "",
+			killed: false,
+			truncated: false,
+		}))
+
 		const startupInput = "'pi' '--session' '/tmp/a b.jsonl' 'literal $(whoami)'\n"
 
 		const result = await launchTerminalSplit({ exec }, { cwd: "/tmp/project with spaces" }, startupInput, direction)
 
 		expect(result).toEqual({ ok: true, terminalName: "Rex" })
+		expect(exec).toHaveBeenCalledTimes(2)
+		expect(exec.mock.calls[0]).toEqual(["rex", ["block", "inspect", "block:source", "--json"], {}])
+		const [command, args] = exec.mock.calls[1]!
+		expect([command, ...args.slice(0, 3)]).toEqual(["rex", "api", "call", "session.new_split"])
+		expect(JSON.parse(args[3]!)).toEqual({
+			session_id: "session:source",
+			anchor_id: "block:source",
+			direction: rexDirection,
+			side,
+			focus: true,
+			layout: {
+				block: {
+					flavor: "com.superlogical.terminal.shell",
+					options: { cwd: "/tmp/project with spaces", command: ["sh", "-c", startupInput] },
+				},
+			},
+		})
+	})
+
+	test("reports a failed session lookup without splitting", async () => {
+		const exec = mock(async () => ({
+			code: 3,
+			stdout: "",
+			stderr: 'Error: block target "block:source" not found\n',
+			killed: false,
+			truncated: false,
+		}))
+
+		expect(await launchTerminalSplit({ exec }, { cwd: "/tmp" }, "'pi'\n", "right")).toEqual({
+			ok: false,
+			terminalName: "Rex",
+			reason: 'Error: block target "block:source" not found',
+		})
 		expect(exec).toHaveBeenCalledTimes(1)
-		expect(exec).toHaveBeenCalledWith("rex", [
-			"split",
-			"--block",
-			"block:source",
-			"--split",
-			rexDirection,
-			"--cwd",
-			"/tmp/project with spaces",
-			"--",
-			"sh",
-			"-c",
-			startupInput,
-		])
 	})
 
 	test.each([
 		[" server unavailable\n", "", "server unavailable"],
 		["", " failed\n", "failed"],
-		["", "", "unknown rex error"],
+		["", "", "rex api call session.new_split failed"],
 	])("reports Rex errors without falling back to another terminal", async (stderr, stdout, reason) => {
-		const exec = mock(async () => ({ code: 1, stdout, stderr, killed: false, truncated: false }))
+		const exec = mock(async (_command: string, args: string[]) =>
+			args[0] === "block"
+				? {
+						code: 0,
+						stdout: JSON.stringify({ session_id: "session:source", block: { block_id: "block:source" } }),
+						stderr: "",
+						killed: false,
+						truncated: false,
+					}
+				: { code: 1, stdout, stderr, killed: false, truncated: false },
+		)
+
 		expect(await launchTerminalSplit({ exec }, { cwd: "/tmp" }, "'pi'\n", "right")).toEqual({
 			ok: false,
 			terminalName: "Rex",
 			reason,
 		})
-		expect(exec).toHaveBeenCalledTimes(1)
+		expect(exec).toHaveBeenCalledTimes(2)
 	})
 })
 

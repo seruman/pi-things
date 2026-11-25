@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { z } from "zod"
-import { type Exec, newBlock, showBlock } from "./rex"
+import { type Host, createRex } from "../lib/rex/client"
+import { newBlock, showBlock } from "./rex"
 
 const requestSchema = z
 	.object({
@@ -37,10 +38,12 @@ let onCreate: (() => void) | undefined
 
 let windows: {
 	window_id: string
-	layers: { layer_id: string; kind: string; blocks: { block_id: string }[] }[]
+	layers: { layer_id: string; kind: string; bounds: number[]; layout: null; blocks: { block_id: string }[] }[]
 }[]
 
-const exec: Exec = async (_command, argv, signal) => {
+const exec: Host["exec"] = async (_command, argv, options) => {
+	const signal = options?.signal
+
 	if (argv[0] === "block" && argv[1] === "inspect") {
 		expect(argv).toEqual(["block", "inspect", "block:parent", "--json"])
 
@@ -51,16 +54,15 @@ const exec: Exec = async (_command, argv, signal) => {
 		}
 	}
 
-	expect(argv[3]).toBe("session:parent")
-	const method = argv[4]!
-	const args = requestSchema.parse(JSON.parse(argv[5]!))
+	const method = argv[2]!
+	const args = requestSchema.parse(JSON.parse(argv[3]!))
 	calls.push({ method, args, signal })
 	signal?.throwIfAborted()
 
 	const response = () => {
 		switch (method) {
 			case "session.view":
-				return { active_window_id: "window:other", windows }
+				return { revision: 1, session_id: "session:parent", active_window_id: "window:other", windows }
 			case "session.new_layer":
 				onCreate?.()
 
@@ -83,6 +85,8 @@ const exec: Exec = async (_command, argv, signal) => {
 	return { code: 0, stderr: "", stdout: JSON.stringify(response()) }
 }
 
+const rex = createRex({ exec })
+
 beforeEach(() => {
 	savedSession = process.env.REX_SESSION
 	savedBlock = process.env.REX_BLOCK
@@ -96,8 +100,20 @@ beforeEach(() => {
 		{
 			window_id: "window:parent",
 			layers: [
-				{ layer_id: "layer:parent", kind: "tiled", blocks: [{ block_id: "block:parent" }] },
-				{ layer_id: "layer:child", kind: "floating", blocks: [{ block_id: "block:child" }] },
+				{
+					layer_id: "layer:parent",
+					kind: "tiled",
+					bounds: [0, 0, 1, 1],
+					layout: null,
+					blocks: [{ block_id: "block:parent" }],
+				},
+				{
+					layer_id: "layer:child",
+					kind: "floating",
+					bounds: [0.1, 0.1, 0.8, 0.8],
+					layout: null,
+					blocks: [{ block_id: "block:child" }],
+				},
 			],
 		},
 	]
@@ -112,11 +128,12 @@ afterEach(() => {
 })
 
 test.each([undefined, "session:stale"])(
-	"creates in the resolved session without focus, then minimizes (REX_SESSION: %s)",
+	"creates in the session Rex reports for Pi's pane, without focus, then minimizes (REX_SESSION: %s)",
 	async (legacySession) => {
 		if (legacySession) process.env.REX_SESSION = legacySession
-		expect(await newBlock(exec, "/project", "abc123", ["pi", "prompt"])).toBe("block:child")
+		expect(await newBlock(rex, "/project", "abc123", ["pi", "prompt"])).toBe("block:child")
 		expect(calls.map(({ method }) => method)).toEqual(["session.view", "session.new_layer", "session.set_layer_state"])
+		expect(calls.map(({ args }) => args.session_id)).toEqual(["session:parent", "session:parent", "session:parent"])
 		expect(calls[1]?.args).toEqual({
 			session_id: "session:parent",
 			window_id: "window:parent",
@@ -141,13 +158,13 @@ test.each([undefined, "session:stale"])(
 test.each(["missing env", "unplaced block"])("does not fall back to the active window: %s", async (reason) => {
 	if (reason === "missing env") Reflect.deleteProperty(process.env, "REX_BLOCK")
 	else windows = []
-	await expect(newBlock(exec, "/project", "abc123", ["pi"])).rejects.toThrow()
+	await expect(newBlock(rex, "/project", "abc123", ["pi"])).rejects.toThrow()
 	expect(calls.some(({ method }) => method === "session.new_layer")).toBe(false)
 })
 
 test("restores the current floating layer and focuses the specific child without moving it", async () => {
 	windows[0]!.layers[1]!.layer_id = "layer:moved"
-	await showBlock(exec, "block:child")
+	await showBlock(rex, "block:child")
 	expect(calls.map(({ method }) => method)).toEqual(["session.view", "session.set_layer_state", "session.focus_block"])
 	expect(calls[1]?.args).toMatchObject({ layer_id: "layer:moved", state: "normal", focus: true })
 	expect(calls[2]?.args).toMatchObject({ block_id: "block:child" })
@@ -155,7 +172,7 @@ test("restores the current floating layer and focuses the specific child without
 
 test("respects a child manually docked into the tiled layout", async () => {
 	windows[0]!.layers[1]!.kind = "tiled"
-	await showBlock(exec, "block:child")
+	await showBlock(rex, "block:child")
 	expect(calls.map(({ method }) => method)).toEqual(["session.view", "session.focus_block"])
 })
 
@@ -164,7 +181,7 @@ test.each([false, true])("closes the created terminal if minimizing fails (cance
 
 	if (cancelled) onCreate = () => controller.abort()
 	else failMinimize = true
-	await expect(newBlock(exec, "/project", "abc123", ["pi"], controller.signal)).rejects.toThrow()
+	await expect(newBlock(rex, "/project", "abc123", ["pi"], controller.signal)).rejects.toThrow()
 	expect(calls.at(-1)).toEqual({
 		method: "block.close",
 		args: { session_id: "session:parent", block_id: "block:child" },
@@ -175,5 +192,5 @@ test.each([false, true])("closes the created terminal if minimizing fails (cance
 test("identifies the child when both minimizing and cleanup fail", async () => {
 	failMinimize = true
 	failClose = true
-	await expect(newBlock(exec, "/project", "abc123", ["pi"])).rejects.toThrow("block:child")
+	await expect(newBlock(rex, "/project", "abc123", ["pi"])).rejects.toThrow("block:child")
 })

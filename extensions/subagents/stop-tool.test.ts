@@ -16,6 +16,17 @@ import { getRun, prepareRun, runDirectory, writeMetadata } from "./runs"
 import { requestStop, stopAcknowledged, stopRequested } from "./stop"
 import { installPrivateChild } from "./private-child"
 import { readCompletion } from "./completion"
+import type { RexEvents } from "./liveness"
+
+// An event stream that stays open and silent until it is stopped.
+const quietEvents: RexEvents = (_session, signal) => ({
+	[Symbol.asyncIterator]: () => ({
+		next: () =>
+			new Promise((resolve) =>
+				signal.addEventListener("abort", () => resolve({ done: true, value: undefined }), { once: true }),
+			),
+	}),
+})
 
 test("agent_stop rejects unsubmitted private input while awaiting Rex close", async () => {
 	const previous = process.env.PI_CODING_AGENT_DIR
@@ -64,7 +75,7 @@ test("agent_stop rejects unsubmitted private input while awaiting Rex close", as
 							}
 						}
 
-						if (args[4] === "block.close") {
+						if (args[2] === "block.close") {
 							calls.push("close requested")
 							closeEntered.open()
 							await closeAllowed.promise
@@ -85,7 +96,7 @@ test("agent_stop rejects unsubmitted private input while awaiting Rex close", as
 				},
 				undefined,
 				delivery,
-				() => () => {},
+				quietEvents,
 			)
 		},
 	})
@@ -241,7 +252,7 @@ async function lifecycleFixture(options: { compact?: boolean; blocked?: Promise<
 							}
 						}
 
-						if (args[4] !== "block.close") throw new Error(`Unexpected Rex operation ${args.join(" ")}`)
+						if (args[2] !== "block.close") throw new Error(`Unexpected Rex operation ${args.join(" ")}`)
 						closeEntered.open()
 						await closeAllowed.promise
 						await child.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" })
@@ -257,7 +268,7 @@ async function lifecycleFixture(options: { compact?: boolean; blocked?: Promise<
 				},
 				undefined,
 				delivery,
-				() => () => {},
+				quietEvents,
 			)
 		},
 	})

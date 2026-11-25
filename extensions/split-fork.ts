@@ -11,6 +11,8 @@ import {
 } from "@earendil-works/pi-coding-agent"
 import type { AutocompleteItem } from "@earendil-works/pi-tui"
 import { z } from "zod"
+import { createRex } from "./lib/rex/client"
+import type { SessionNewSplitArgs } from "./lib/rex/generated"
 
 const VALID_DIRECTIONS = ["right", "left", "down", "up"] as const
 
@@ -152,6 +154,13 @@ export function parseSplitForkArgs(raw: string): SplitForkArgs {
 	throw new Error(`Unknown option: ${unknownFlag ?? trimmed}`)
 }
 
+const SPLITS = {
+	right: { direction: "horizontal", side: "after" },
+	left: { direction: "horizontal", side: "before" },
+	down: { direction: "vertical", side: "after" },
+	up: { direction: "vertical", side: "before" },
+} as const satisfies Record<SplitDirection, Pick<SessionNewSplitArgs, "direction" | "side">>
+
 async function launchRexSplit(
 	pi: SplitExecutor,
 	ctx: SplitContext,
@@ -161,28 +170,23 @@ async function launchRexSplit(
 	const block = process.env.REX_BLOCK?.trim()
 
 	if (!block) return { ok: false, terminalName: "Rex", reason: "missing REX_BLOCK" }
-	const rexDirection = direction === "up" ? "above" : direction === "down" ? "below" : direction
 
-	const result = await pi.exec("rex", [
-		"split",
-		"--block",
-		block,
-		"--split",
-		rexDirection,
-		"--cwd",
-		ctx.cwd,
-		"--",
-		"sh",
-		"-c",
-		startupInput,
-	])
-
-	if (result.code !== 0) {
-		return {
-			ok: false,
-			terminalName: "Rex",
-			reason: result.stderr?.trim() || result.stdout?.trim() || "unknown rex error",
-		}
+	try {
+		const rex = createRex(pi)
+		await rex.call("session.new_split", {
+			session_id: await rex.blockSession(block),
+			anchor_id: block,
+			...SPLITS[direction],
+			focus: true,
+			layout: {
+				block: {
+					flavor: "com.superlogical.terminal.shell",
+					options: { cwd: ctx.cwd, command: ["sh", "-c", startupInput] },
+				},
+			},
+		})
+	} catch (error) {
+		return { ok: false, terminalName: "Rex", reason: error instanceof Error ? error.message : String(error) }
 	}
 
 	return { ok: true, terminalName: "Rex" }

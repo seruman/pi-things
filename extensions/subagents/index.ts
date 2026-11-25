@@ -12,6 +12,7 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent"
 import { type SelectItem, SelectList } from "@earendil-works/pi-tui"
+import { type Rex, createRex } from "../lib/rex/client"
 import { workStatus, type WorkStatus } from "../lib/session-delivery/mailbox"
 import {
 	runHandleSchema,
@@ -30,9 +31,8 @@ import type { ParentContext, ParentHost, SubagentTool } from "./contracts"
 import { CompletionCoordinator, completionAnswer, readCompletion, type CompletionInvocation } from "./completion"
 import { isManagedChildLaunch, parentExtensionFlags } from "./parent-flags"
 import { ProgramStatusReporter } from "./program-status"
-import { RexLiveness, type WatchRexEvents } from "./liveness"
+import { RexLiveness, type RexEvents } from "./liveness"
 import {
-	type Exec,
 	type ProcessReader,
 	type RunState,
 	closeBlock,
@@ -270,7 +270,7 @@ function assertNotStopped(run: RunMetadata): void {
 
 // Closing and retaining a run is shared by explicit stop and foreground cancellation.
 async function stopRun(
-	exec: Exec,
+	rex: Rex,
 	handle: RunHandle,
 	options: { parentSessionId: SessionId; force?: boolean; signal?: AbortSignal },
 ): Promise<RunMetadata> {
@@ -280,7 +280,7 @@ async function stopRun(
 	const { signal } = options
 
 	if (!options.force) {
-		let seen = await readProcess(exec, run.blockId, signal)
+		let seen = await readProcess(rex, run.blockId, signal)
 
 		if (seen.alive) {
 			requestStop(run)
@@ -298,7 +298,7 @@ async function stopRun(
 				}
 
 				await new Promise((resolveDelay) => setTimeout(resolveDelay, 100))
-				seen = await readProcess(exec, run.blockId, signal)
+				seen = await readProcess(rex, run.blockId, signal)
 			}
 		}
 	}
@@ -310,10 +310,10 @@ async function stopRun(
 	}
 
 	try {
-		await closeBlock(exec, run.blockId, signal)
+		await closeBlock(rex, run.blockId, signal)
 	} catch (error) {
 		// Another stop may have closed it while this call was awaiting Rex.
-		if ((await readProcess(exec, run.blockId, signal)).exists) throw error
+		if ((await readProcess(rex, run.blockId, signal)).exists) throw error
 	}
 
 	// Re-read after closing: the bridge may have updated its session path or final state.
@@ -323,12 +323,12 @@ async function stopRun(
 }
 
 async function settle(
-	exec: Exec,
+	rex: Rex,
 	initialRun: RunMetadata,
 	signal?: AbortSignal,
 	timeoutSec = 1800,
 	invocation?: CompletionInvocation,
-	inspect: ProcessReader = (blockId, signal) => readProcess(exec, blockId, signal),
+	inspect: ProcessReader = (blockId, signal) => readProcess(rex, blockId, signal),
 ): Promise<RunResult> {
 	if (!Number.isInteger(timeoutSec) || timeoutSec <= 0) throw new Error("timeoutSec must be a positive integer")
 	let run = initialRun
@@ -459,7 +459,7 @@ async function settle(
 }
 
 async function spawn(
-	exec: Exec,
+	rex: Rex,
 	pi: ParentHost,
 	ctx: ParentContext,
 	params: SpawnParameters,
@@ -505,7 +505,7 @@ async function spawn(
 
 	try {
 		const blockId = await newBlock(
-			exec,
+			rex,
 			cwd,
 			draft.name ?? prepared.handle,
 			launchCommand(draft, [params.prompt]),
@@ -535,14 +535,14 @@ type DisplayStatus = { state: RunState; error?: string }
 
 // Presentation must isolate failed Rex queries without mistaking them for child exits/errors.
 async function displayStatus(
-	exec: Exec,
+	rex: Rex,
 	run: RunMetadata,
 	signal?: AbortSignal,
 	inspect?: ProcessReader,
 ): Promise<DisplayStatus> {
 	try {
 		signal?.throwIfAborted()
-		const state = await effectiveRunState(exec, run, signal, inspect)
+		const state = await effectiveRunState(rex, run, signal, inspect)
 		const status: DisplayStatus = { state }
 
 		if (run.error) status.error = run.error
@@ -600,10 +600,16 @@ export function installParent(
 	pi: ParentHost,
 	programStatus = new ProgramStatusReporter(),
 	delivery?: FamilyDelivery,
-	watchEvents?: WatchRexEvents,
+	events?: RexEvents,
 ): void {
-	const exec: Exec = (command, args, signal) => pi.exec(command, args, signal ? { signal } : {})
-	const liveness = new RexLiveness(exec, watchEvents)
+	const rex = createRex(pi)
+
+	const liveness = new RexLiveness(
+		(blockId, signal) => readProcess(rex, blockId, signal),
+		events ?? ((session, signal) => rex.events({ session, signal })),
+		(block) => rex.blockSession(block),
+	)
+
 	let widgetTimer: ReturnType<typeof setInterval> | undefined
 	let widgetContext: ParentContext | undefined
 	let refreshingWidget = false
@@ -624,7 +630,7 @@ export function installParent(
 			const statuses = await Promise.all(
 				listRuns(sessionIdSchema.parse(ctx.sessionManager.getSessionId())).map(async (run) => ({
 					run,
-					...(await displayStatus(exec, run, undefined, liveness.read)),
+					...(await displayStatus(rex, run, undefined, liveness.read)),
 				})),
 			)
 
@@ -725,11 +731,11 @@ export function installParent(
 			if (!run.suspended && !run.name) continue
 
 			try {
-				const seen = await readProcess(exec, run.blockId)
+				const seen = await readProcess(rex, run.blockId)
 
 				if (seen.alive) {
 					// Repair labels created by older versions, including surviving children on /reload.
-					if (run.name) await setBlockName(exec, run.blockId, run.name)
+					if (run.name) await setBlockName(rex, run.blockId, run.name)
 
 					if (run.suspended) {
 						clearStopSignals(run)
@@ -741,7 +747,7 @@ export function installParent(
 
 				if (!run.suspended) continue
 
-				if (seen.exists) await closeBlock(exec, run.blockId)
+				if (seen.exists) await closeBlock(rex, run.blockId)
 
 				if (!existsSync(run.sessionFile)) {
 					updateMetadata(runDirectory(run.handle, run.parentSessionId), {
@@ -761,7 +767,7 @@ export function installParent(
 				)
 
 				if (!starting) throw new Error(`Cannot resume: metadata missing for ${run.handle}`)
-				const blockId = await newBlock(exec, run.cwd, run.name ?? run.handle, launchCommand(starting))
+				const blockId = await newBlock(rex, run.cwd, run.name ?? run.handle, launchCommand(starting))
 				updateMetadata(runDirectory(run.handle, run.parentSessionId), { blockId, suspended: false })
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error)
@@ -820,17 +826,17 @@ export function installParent(
 
 		for (const run of listRuns(sessionIdSchema.parse(ctx.sessionManager.getSessionId()))) {
 			try {
-				const seen = await readProcess(exec, run.blockId)
+				const seen = await readProcess(rex, run.blockId)
 
 				if (!seen.alive) {
-					if (seen.exists) await closeBlock(exec, run.blockId)
+					if (seen.exists) await closeBlock(rex, run.blockId)
 
 					if (!run.suspended) markStopped(run.handle, run.parentSessionId)
 					continue
 				}
 
 				updateMetadata(runDirectory(run.handle, run.parentSessionId), { suspended: true })
-				await closeBlock(exec, run.blockId)
+				await closeBlock(rex, run.blockId)
 			} catch (error) {
 				failures.push(error instanceof Error ? error : new Error(String(error)))
 			}
@@ -841,11 +847,11 @@ export function installParent(
 		if (failures.length > 0) throw new AggregateError(failures, "subagent suspend failed")
 	})
 
-	registerCommand(pi, exec)
-	registerTools(pi, exec, accounting, completions, delivery, liveness.read)
+	registerCommand(pi, rex)
+	registerTools(pi, rex, accounting, completions, delivery, liveness.read)
 }
 
-function registerCommand(pi: ParentHost, exec: Exec): void {
+function registerCommand(pi: ParentHost, rex: Rex): void {
 	pi.registerCommand("subagent", {
 		description: "Restore and focus a subagent spawned by this session",
 		handler: async (_args, ctx) => {
@@ -853,7 +859,7 @@ function registerCommand(pi: ParentHost, exec: Exec): void {
 			const items: SelectItem[] = []
 
 			for (const run of runs) {
-				const status = await displayStatus(exec, run)
+				const status = await displayStatus(rex, run)
 
 				if (status.state === "exited" || status.state === "suspended" || status.state === "stopped") continue
 
@@ -876,7 +882,7 @@ function registerCommand(pi: ParentHost, exec: Exec): void {
 
 			if (!selected) return
 			const run = getRun(runHandleSchema.parse(selected), sessionIdSchema.parse(ctx.sessionManager.getSessionId()))
-			await showBlock(exec, run.blockId)
+			await showBlock(rex, run.blockId)
 		},
 	})
 }
@@ -889,7 +895,7 @@ type InternalTool<Params extends TSchema, Result extends JsonValue> = Omit<Subag
 
 function registerTools(
 	pi: ParentHost,
-	exec: Exec,
+	rex: Rex,
 	accounting: UsageAccounting,
 	completions: CompletionCoordinator,
 	delivery?: FamilyDelivery,
@@ -939,8 +945,8 @@ function registerTools(
 
 			const name = normalizeRunName(params.name)
 
-			if (!run.stoppedAt && (await readProcess(exec, run.blockId, signal)).exists) {
-				await setBlockName(exec, run.blockId, name, signal)
+			if (!run.stoppedAt && (await readProcess(rex, run.blockId, signal)).exists) {
+				await setBlockName(rex, run.blockId, name, signal)
 			}
 
 			const updated = updateMetadata(runDirectory(run.handle, run.parentSessionId), { name })
@@ -976,7 +982,7 @@ function registerTools(
 						cwd: run.cwd,
 						model: { provider: run.provider, id: run.model },
 						thinking: run.thinking,
-						...(await displayStatus(exec, run, signal)),
+						...(await displayStatus(rex, run, signal)),
 					}
 
 					if (run.name !== undefined) item.name = run.name
@@ -1015,7 +1021,7 @@ function registerTools(
 		parameters: spawnParameters,
 		outputSchema: spawnSchema,
 		async execute(_id, params, signal, _onUpdate, ctx, invocation) {
-			const run = await spawn(exec, pi, ctx, params, signal, invocation)
+			const run = await spawn(rex, pi, ctx, params, signal, invocation)
 
 			if (params.background) {
 				const body: BackgroundResult = {
@@ -1032,9 +1038,9 @@ function registerTools(
 			}
 
 			try {
-				return settledResult(await settle(exec, run, signal, 1800, invocation, inspect))
+				return settledResult(await settle(rex, run, signal, 1800, invocation, inspect))
 			} finally {
-				if (signal?.aborted) await stopRun(exec, run.handle, { parentSessionId: run.parentSessionId })
+				if (signal?.aborted) await stopRun(rex, run.handle, { parentSessionId: run.parentSessionId })
 			}
 		},
 	})
@@ -1064,7 +1070,7 @@ function registerTools(
 			let run = ownedRun(identity)
 			assertNotStopped(run)
 			const initial = run
-			const seen = await readProcess(exec, run.blockId, signal)
+			const seen = await readProcess(rex, run.blockId, signal)
 			run = ownedRun(identity)
 			assertNotStopped(run)
 
@@ -1120,7 +1126,7 @@ function registerTools(
 
 			invocation.reserve(run.handle)
 
-			return settledResult(await settle(exec, run, signal, params.timeoutSec, invocation, inspect))
+			return settledResult(await settle(rex, run, signal, params.timeoutSec, invocation, inspect))
 		},
 	})
 
@@ -1149,7 +1155,7 @@ function registerTools(
 			ownedRun(identity)
 			invocation.reserve(identity.handle)
 
-			const run = await stopRun(exec, identity.handle, {
+			const run = await stopRun(rex, identity.handle, {
 				parentSessionId: identity.parentSessionId,
 				force: params.force,
 				signal,

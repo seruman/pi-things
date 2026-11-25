@@ -1,47 +1,13 @@
-import { spawn } from "node:child_process"
-import { createInterface } from "node:readline"
-import { z } from "zod"
-import { resolveRexSession } from "../lib/rex"
-import { type Exec, readProcess } from "./rex"
+import type { RexEvent } from "../lib/rex/client"
+import type { ProcessReader } from "./rex"
 
-type ProcessStatus = Awaited<ReturnType<typeof readProcess>>
+type ProcessStatus = Awaited<ReturnType<ProcessReader>>
 
-export type WatchRexEvents = (session: string, onLine: (line: string) => void, onDisconnect: () => void) => () => void
+/** Streams the session's Rex events until the signal aborts. */
+export type RexEvents = (session: string, signal: AbortSignal) => AsyncIterable<RexEvent>
 
-const watchRexEvents: WatchRexEvents = (session, onLine, onDisconnect) => {
-	const child = spawn("rex", ["events", "-s", session, "--json"], { stdio: ["ignore", "pipe", "ignore"] })
-	const lines = createInterface({ input: child.stdout! })
-	let closed = false
-
-	const disconnect = () => {
-		if (closed) return
-		closed = true
-		lines.close()
-		onDisconnect()
-	}
-
-	lines.on("line", onLine)
-	child.once("error", disconnect)
-	child.once("close", disconnect)
-
-	return () => {
-		closed = true
-		lines.close()
-		child.kill()
-	}
-}
-
-// Verified against rex events --json. Ignore all data except events for tracked blocks.
-const eventSchema = z.object({
-	type: z.literal("session_event"),
-	payload: z.object({
-		session_id: z.string(),
-		event: z.object({
-			type: z.string(),
-			payload: z.object({ block_id: z.string(), name: z.string().optional() }),
-		}),
-	}),
-})
+/** Finds the session a block is in now. */
+export type BlockSession = (block: string) => Promise<string>
 
 interface Observation {
 	version: number
@@ -62,8 +28,9 @@ export class RexLiveness {
 	private onChange: () => void = () => {}
 
 	constructor(
-		private readonly exec: Exec,
-		private readonly watch: WatchRexEvents = watchRexEvents,
+		private readonly inspect: ProcessReader,
+		private readonly events: RexEvents,
+		private readonly blockSession: BlockSession,
 	) {}
 
 	async start(onChange: () => void): Promise<void> {
@@ -77,7 +44,9 @@ export class RexLiveness {
 	}
 
 	private async connect(): Promise<void> {
-		if (!this.active || !this.block) return
+		const block = this.block
+
+		if (!this.active || !block) return
 		const generation = ++this.generation
 
 		const disconnected = () => {
@@ -93,50 +62,59 @@ export class RexLiveness {
 			this.retryDelay = Math.min(this.retryDelay * 2, 30_000)
 		}
 
+		let session: string
+
 		try {
-			const session = await resolveRexSession(this.exec, this.block)
-
-			if (!this.active || generation !== this.generation) return
-			this.disconnect = this.watch(
-				session,
-				(line) => {
-					if (!this.active || generation !== this.generation) return
-					let parsed: ReturnType<typeof eventSchema.safeParse>
-
-					try {
-						parsed = eventSchema.safeParse(JSON.parse(line))
-					} catch {
-						return
-					}
-
-					if (!parsed.success || parsed.data.payload.session_id !== session) return
-					this.healthy = true
-					this.retryDelay = 1000
-					const event = parsed.data.payload.event
-					const observation = this.observations.get(event.payload.block_id)
-
-					if (!observation) return
-
-					if (event.type === "block_closed") {
-						observation.value = { exists: false, alive: false }
-					} else if (event.type === "block_event" && event.payload.name === "child_exited") {
-						observation.value = { exists: true, alive: false }
-					} else if (event.type === "block_event" && event.payload.name === "process_changed") {
-						// Foreground can be null while the terminal's program is still alive.
-						observation.value = undefined
-					} else {
-						return
-					}
-
-					observation.version++
-					observation.checkedAt = Date.now()
-					this.onChange()
-				},
-				disconnected,
-			)
+			// Pi's pane can move to another session: find it again on every connect.
+			session = await this.blockSession(block)
 		} catch {
 			disconnected()
+
+			return
 		}
+
+		if (!this.active || generation !== this.generation) return
+		const controller = new AbortController()
+		this.disconnect = () => controller.abort()
+
+		void (async () => {
+			try {
+				for await (const event of this.events(session, controller.signal)) {
+					if (!this.active || generation !== this.generation) return
+					this.observe(session, event)
+				}
+			} catch {
+				// Any end of the stream, failed or not, is a disconnect.
+			}
+
+			disconnected()
+		})()
+	}
+
+	private observe(session: string, event: RexEvent): void {
+		if (event.type !== "session_event" || event.payload.session_id !== session) return
+		this.healthy = true
+		this.retryDelay = 1000
+		const inner = event.payload.event
+		const blockId = inner.type === "block_closed" || inner.type === "block_event" ? inner.payload.block_id : undefined
+		const observation = blockId === undefined ? undefined : this.observations.get(blockId)
+
+		if (!observation) return
+
+		if (inner.type === "block_closed") {
+			observation.value = { exists: false, alive: false }
+		} else if (inner.type === "block_event" && inner.payload.name === "child_exited") {
+			observation.value = { exists: true, alive: false }
+		} else if (inner.type === "block_event" && inner.payload.name === "process_changed") {
+			// Foreground can be null while the terminal's program is still alive.
+			observation.value = undefined
+		} else {
+			return
+		}
+
+		observation.version++
+		observation.checkedAt = Date.now()
+		this.onChange()
 	}
 
 	readonly read = async (blockId: string, signal?: AbortSignal): Promise<ProcessStatus> => {
@@ -152,7 +130,7 @@ export class RexLiveness {
 
 		const generation = this.generation
 		const version = observation.version
-		const value = await readProcess(this.exec, blockId, signal)
+		const value = await this.inspect(blockId, signal)
 
 		if (this.observations.get(blockId) === observation && generation === this.generation) {
 			// An exit/close received during the query wins over its older snapshot.

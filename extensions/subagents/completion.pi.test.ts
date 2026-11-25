@@ -14,6 +14,17 @@ import { installBridge } from "./bridge"
 import { familyPolicy } from "./family"
 import { getRun, prepareRun, runDirectory, writeMetadata } from "./runs"
 import { COMPLETION_MARKER, readCompletion } from "./completion"
+import type { RexEvents } from "./liveness"
+
+// An event stream that stays open and silent until it is stopped.
+const quietEvents: RexEvents = (_session, signal) => ({
+	[Symbol.asyncIterator]: () => ({
+		next: () =>
+			new Promise((resolve) =>
+				signal.addEventListener("abort", () => resolve({ done: true, value: undefined }), { once: true }),
+			),
+	}),
+})
 
 async function fixture(
 	options: {
@@ -56,13 +67,13 @@ async function fixture(
 							}
 						}
 
-						if (args[4] === "block.close") return { code: 0, stdout: "{}", stderr: "", killed: false, truncated: false }
+						if (args[2] === "block.close") return { code: 0, stdout: "{}", stderr: "", killed: false, truncated: false }
 						throw new Error(`Unexpected process operation ${args.join(" ")}`)
 					},
 				},
 				undefined,
 				delivery,
-				() => () => {},
+				quietEvents,
 			)
 
 			if (options.compact) {

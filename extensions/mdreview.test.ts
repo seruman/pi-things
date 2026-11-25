@@ -52,7 +52,7 @@ describe("Rex", () => {
 	})
 
 	test("asks for a floating terminal layer in the caller's window", () => {
-		const request = JSON.parse(newLayerRequest({ session: "session:a", block: "block:b" }, "window:w", "/p", ["x"]))
+		const request = newLayerRequest({ session: "session:a", block: "block:b" }, "window:w", "/p", ["x"])
 		expect(request).toEqual({
 			session_id: "session:a",
 			bounds: [0.2, 0.06, 0.6, 0.88],
@@ -62,9 +62,9 @@ describe("Rex", () => {
 				block: { flavor: "com.superlogical.terminal.shell", label: "mdreview", options: { command: ["x"], cwd: "/p" } },
 			},
 		})
-		expect(
-			JSON.parse(newLayerRequest({ session: "session:a", block: "block:b" }, undefined, "/p", ["x"])),
-		).not.toHaveProperty("window_id")
+		expect(newLayerRequest({ session: "session:a", block: "block:b" }, undefined, "/p", ["x"])).not.toHaveProperty(
+			"window_id",
+		)
 	})
 })
 
@@ -110,7 +110,19 @@ describe("what gets reviewed", () => {
 function fakeRex(onWait: () => Promise<void>, waited = 0) {
 	const calls: string[][] = []
 	const ok = (stdout: string) => ({ code: 0, stdout, stderr: "", killed: false, truncated: false })
-	const windows = { windows: [{ window_id: "window:w", layers: [{ blocks: [{ block_id: "block:b" }] }] }] }
+
+	const view = {
+		revision: 1,
+		session_id: "session:a",
+		windows: [
+			{
+				window_id: "window:w",
+				layers: [
+					{ layer_id: "layer:b", kind: "tiled", bounds: [0, 0, 1, 1], layout: null, blocks: [{ block_id: "block:b" }] },
+				],
+			},
+		],
+	}
 
 	const exec = mock(async (command: string, args: string[]) => {
 		calls.push([command, ...args])
@@ -119,17 +131,19 @@ function fakeRex(onWait: () => Promise<void>, waited = 0) {
 			return ok(JSON.stringify({ session_id: "session:a", block: { block_id: "block:b" } }))
 		}
 
-		if (args[0] === "session") return ok(JSON.stringify(windows))
-
 		if (args[0] === "wait") {
 			await onWait()
 
-			return { ...ok(""), code: waited }
+			return { ...ok(JSON.stringify({ exit_code: waited })), code: waited }
 		}
 
-		if (args.includes("session.new_layer")) return ok(JSON.stringify({ layer_id: "layer:l", block_ids: ["block:m"] }))
+		if (args[2] === "session.view") return ok(JSON.stringify(view))
 
-		return ok("{}")
+		if (args[2] === "session.new_layer") {
+			return ok(JSON.stringify({ layer_id: "layer:l", block_ids: ["block:m"], revision: 2 }))
+		}
+
+		return ok(JSON.stringify({ revision: 3 }))
 	})
 
 	return { calls, exec }
@@ -172,20 +186,24 @@ describe("a review", () => {
 		expect(sent).toEqual([
 			["I reviewed your last message in mdreview. My feedback:\n\n# Review\n\nfix it\n", { deliverAs: "followUp" }],
 		])
-		const methods = calls.filter((c) => c[1] === "api").map((c) => c[5])
-		expect(methods).toEqual(["session.new_layer", "session.close_layer", "session.focus_block"])
+		const methods = calls.filter((c) => c[1] === "api").map((c) => c[3])
+		expect(methods).toEqual(["session.view", "session.new_layer", "session.close_layer", "session.focus_block"])
 
 		for (const call of calls.filter((c) => c[1] === "api")) {
-			expect(call[4]).toBe("session:a")
-			expect(JSON.parse(call[6]).session_id).toBe("session:a")
+			expect(JSON.parse(call[4]!).session_id).toBe("session:a")
 		}
 
-		expect(calls.find((c) => c[1] === "wait")).toEqual(["rex", "wait", "-s", "session:a", "block:m"])
+		expect(JSON.parse(calls.find((c) => c[3] === "session.close_layer")![4])).toEqual({
+			session_id: "session:a",
+			layer_id: "layer:l",
+		})
 
-		expect(JSON.parse(calls.find((c) => c[5] === "session.new_layer")![6]).layout.block.options.command[3]).toBe(
+		expect(calls.find((c) => c[1] === "wait")).toEqual(["rex", "wait", "--json", "-s", "session:a", "block:m"])
+
+		expect(JSON.parse(calls.find((c) => c[3] === "session.new_layer")![4]).layout.block.options.command[3]).toBe(
 			"mdreview",
 		)
-		expect(JSON.parse(calls.find((c) => c[5] === "session.new_layer")![6]).window_id).toBe("window:w")
+		expect(JSON.parse(calls.find((c) => c[3] === "session.new_layer")![4]).window_id).toBe("window:w")
 		expect(await stat(review.directory).catch(() => undefined)).toBeUndefined()
 	})
 
@@ -203,7 +221,7 @@ describe("a review", () => {
 
 		expect(sent).toEqual([])
 		expect(notes).toEqual(["Review closed, nothing sent"])
-		expect(JSON.parse(calls.find((c) => c[5] === "session.new_layer")![6]).layout.block.options.command[2]).toBe(
+		expect(JSON.parse(calls.find((c) => c[3] === "session.new_layer")![4]).layout.block.options.command[2]).toBe(
 			"/custom/mdreview",
 		)
 		expect(calls.map((c) => c[0])).not.toContain("/bin/sh")

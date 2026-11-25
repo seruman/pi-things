@@ -27,6 +27,17 @@ import { installParent } from "./index"
 import { getRun, readRunIdentity, runDirectory, updateMetadata } from "./runs"
 import { acknowledgeStop, stopRequested } from "./stop"
 import { childUsage, sumUsage } from "./usage"
+import type { RexEvents } from "./liveness"
+
+// An event stream that stays open and silent until it is stopped.
+const quietEvents: RexEvents = (_session, signal) => ({
+	[Symbol.asyncIterator]: () => ({
+		next: () =>
+			new Promise((resolve) =>
+				signal.addEventListener("abort", () => resolve({ done: true, value: undefined }), { once: true }),
+			),
+	}),
+})
 
 // Real Pi + codemode + nested dispatch + persisted tool results. Only Rex and model
 // streams are faked: no terminal processes, credentials, or network calls are used.
@@ -56,31 +67,41 @@ test.each([false, true])(
 				}
 			}
 
-			if (args[4] === "session.view") {
+			if (args[2] === "session.view") {
 				return {
 					code: 0,
 					stderr: "",
 					killed: false,
 					truncated: false,
 					stdout: JSON.stringify({
+						revision: 1,
+						session_id: "session:parent",
 						windows: [
 							{
 								window_id: "window:parent",
-								layers: [{ layer_id: "layer:parent", kind: "tiled", blocks: [{ block_id: "block:parent" }] }],
+								layers: [
+									{
+										layer_id: "layer:parent",
+										kind: "tiled",
+										bounds: [0, 0, 1, 1],
+										layout: null,
+										blocks: [{ block_id: "block:parent" }],
+									},
+								],
 							},
 						],
 					}),
 				}
 			}
 
-			if (args[4] === "session.set_layer_state") {
+			if (args[2] === "session.set_layer_state") {
 				return { code: 0, stderr: "", killed: false, truncated: false, stdout: JSON.stringify({ revision: 1 }) }
 			}
 
-			if (args[4] === "session.new_layer") {
+			if (args[2] === "session.new_layer") {
 				const payload = z
 					.object({ options: z.object({ command: z.array(z.string()) }), label: z.string() })
-					.parse(JSON.parse(args[5]).layout.block)
+					.parse(JSON.parse(args[3]).layout.block)
 
 				const handle = runHandleSchema.parse(payload.label.replace("subagent ", ""))
 				const argv = payload.options.command
@@ -155,8 +176,8 @@ test.each([false, true])(
 				return { code: 0, stderr: "", stdout: JSON.stringify({ last_exit: null }), killed: false, truncated: false }
 			}
 
-			if (args[4] === "block.close") {
-				const { block_id } = z.object({ block_id: z.string() }).parse(JSON.parse(args[5]))
+			if (args[2] === "block.close") {
+				const { block_id } = z.object({ block_id: z.string() }).parse(JSON.parse(args[3]))
 				blocks.delete(block_id)
 
 				return {
@@ -197,7 +218,7 @@ test.each([false, true])(
 				noContextFiles: true,
 				extensionFactories: [
 					(pi) => {
-						installParent({ ...pi, exec }, undefined, undefined, () => () => {})
+						installParent({ ...pi, exec }, undefined, undefined, quietEvents)
 						pi.registerTool({
 							name: "native_cost_probe",
 							label: "Native cost probe",

@@ -6,7 +6,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent"
-import { resolveRexSession } from "./lib/rex"
+import { type Rex as RexClient, createRex } from "./lib/rex/client"
+import type { SessionNewLayerArgs } from "./lib/rex/generated"
 
 type Executor = Pick<ExtensionAPI, "exec">
 
@@ -26,15 +27,15 @@ export type Review = {
 
 /** The layer's place: [x, y, w, h] as fractions of the window. mdreview keeps its page in a
  * centred column, so a full-width layer only adds empty sides. */
-const BOUNDS = [0.2, 0.06, 0.6, 0.88]
+const BOUNDS: [number, number, number, number] = [0.2, 0.06, 0.6, 0.88]
 
+/** Pi's pane and the session Rex reports it in now; Rex no longer sets REX_SESSION. */
 export async function rexFromEnv(env: NodeJS.ProcessEnv, pi: Executor): Promise<Rex | undefined> {
 	const block = env.REX_BLOCK?.trim()
 
 	if (env.TERM_PROGRAM !== "rex" || !block) return undefined
-	const session = await resolveRexSession((command, args) => pi.exec(command, args), block)
 
-	return { session, block }
+	return { session: await createRex(pi).blockSession(block), block }
 }
 
 /** The text of the newest assistant message on the branch that finished its turn. */
@@ -72,17 +73,13 @@ export function binary(env: NodeJS.ProcessEnv): string {
 /** The exit status of a command the shell or `env` couldn't find. */
 const NOT_FOUND = 127
 
-/** What `session.new_layer` takes, as far as this asks for. */
-type NewLayer = {
-	session_id: string
-	bounds: number[]
-	focus: boolean
-	window_id?: string
-	layout: { block: { flavor: string; label: string; options: { command: string[]; cwd: string } } }
-}
-
-export function newLayerRequest(rex: Rex, window: string | undefined, cwd: string, command: string[]): string {
-	const request: NewLayer = {
+export function newLayerRequest(
+	rex: Rex,
+	window: string | undefined,
+	cwd: string,
+	command: string[],
+): SessionNewLayerArgs {
+	const request: SessionNewLayerArgs = {
 		session_id: rex.session,
 		bounds: BOUNDS,
 		focus: true,
@@ -91,7 +88,7 @@ export function newLayerRequest(rex: Rex, window: string | undefined, cwd: strin
 
 	if (window) request.window_id = window
 
-	return JSON.stringify(request)
+	return request
 }
 
 /** What the agent gets: the review mdreview wrote, under a line saying what it reviewed. */
@@ -99,24 +96,11 @@ export function feedbackMessage(subject: string, feedback: string): string {
 	return `I reviewed ${subject} in mdreview. My feedback:\n\n${feedback.trim()}\n`
 }
 
-async function windowOf(pi: Executor, rex: Rex): Promise<string | undefined> {
-	const inspected = await pi.exec("rex", ["session", "inspect", rex.session, "--json"])
+async function windowOf(client: RexClient, rex: Rex): Promise<string | undefined> {
+	const view = await client.call("session.view", { session_id: rex.session }).catch(() => undefined)
+	const window = view?.windows?.find((w) => w.layers?.some((l) => l.blocks?.some((b) => b.block_id === rex.block)))
 
-	if (inspected.code !== 0) return undefined
-
-	const session: { windows?: { window_id: string; layers?: { blocks?: { block_id: string }[] }[] }[] } = JSON.parse(
-		inspected.stdout,
-	)
-
-	return session.windows?.find((w) => w.layers?.some((l) => l.blocks?.some((b) => b.block_id === rex.block)))?.window_id
-}
-
-async function callRex(pi: Executor, rex: Rex, method: string, request: string): Promise<string> {
-	const result = await pi.exec("rex", ["api", "call", "-s", rex.session, method, request])
-
-	if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `rex ${method} failed`)
-
-	return result.stdout
+	return window?.window_id ?? undefined
 }
 
 async function readIfThere(file: string): Promise<string | undefined> {
@@ -137,19 +121,22 @@ export type Session = Pick<ExtensionCommandContext, "cwd" | "hasUI" | "isIdle"> 
 /** Opens `review` in a floating layer and, once mdreview exits, sends its review to the agent.
  * Resolves when the layer is open, with what finishes after it closes. */
 export async function open(pi: Host, ctx: Session, rex: Rex, review: Review): Promise<{ done: Promise<void> }> {
-	const window = await windowOf(pi, rex)
-	const request = newLayerRequest(rex, window, ctx.cwd, reviewCommand(binary(process.env), review))
+	const client = createRex(pi)
+	const window = await windowOf(client, rex)
 
-	const created: { layer_id: string; block_ids: string[] } = JSON.parse(
-		await callRex(pi, rex, "session.new_layer", request),
+	const created = await client.call(
+		"session.new_layer",
+		newLayerRequest(rex, window, ctx.cwd, reviewCommand(binary(process.env), review)),
 	)
 
-	const block = created.block_ids[0]
+	const block = created.block_ids?.[0]
+
+	if (!block) throw new Error("Rex created no mdreview block")
 
 	const done = (async () => {
 		try {
 			// `rex wait` returns the terminal child's exit status; the layer itself stays open.
-			const waited = await pi.exec("rex", ["wait", "-s", rex.session, block])
+			const status = await client.wait(block, { session: rex.session })
 			const feedback = await readIfThere(review.output)
 
 			if (feedback?.trim()) {
@@ -157,28 +144,20 @@ export async function open(pi: Host, ctx: Session, rex: Rex, review: Review): Pr
 
 				if (ctx.isIdle()) pi.sendUserMessage(message)
 				else pi.sendUserMessage(message, { deliverAs: "followUp" })
-			} else if (waited.code === NOT_FOUND && ctx.hasUI) {
+			} else if (status === NOT_FOUND && ctx.hasUI) {
 				ctx.ui.notify(`${binary(process.env)} wasn't found in the layer's PATH; set MDREVIEW_BIN`, "error")
-			} else if (waited.code !== 0 && ctx.hasUI) {
-				ctx.ui.notify(`mdreview exited with status ${waited.code}, nothing sent`, "warning")
+			} else if (status !== 0 && ctx.hasUI) {
+				ctx.ui.notify(`mdreview exited with status ${status}, nothing sent`, "warning")
 			} else if (ctx.hasUI) {
 				ctx.ui.notify("Review closed, nothing sent", "info")
 			}
 		} catch (error) {
 			if (ctx.hasUI) ctx.ui.notify(`mdreview: ${error instanceof Error ? error.message : String(error)}`, "error")
 		} finally {
-			await callRex(
-				pi,
-				rex,
-				"session.close_layer",
-				JSON.stringify({ session_id: rex.session, layer_id: created.layer_id }),
-			).catch(() => undefined)
-			await callRex(
-				pi,
-				rex,
-				"session.focus_block",
-				JSON.stringify({ session_id: rex.session, block_id: rex.block }),
-			).catch(() => undefined)
+			await client
+				.call("session.close_layer", { session_id: rex.session, layer_id: created.layer_id })
+				.catch(() => undefined)
+			await client.call("session.focus_block", { session_id: rex.session, block_id: rex.block }).catch(() => undefined)
 			await rm(review.directory, { recursive: true, force: true })
 		}
 	})()

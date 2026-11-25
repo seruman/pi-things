@@ -20,8 +20,9 @@ import type { BridgeContext, LifecycleEvents, LifecycleHandler, ParentContext } 
 import { installParent } from "./index"
 import { isManagedChildLaunch } from "./parent-flags"
 import { ProgramStatusReporter } from "./program-status"
-import type { WatchRexEvents } from "./liveness"
-import { type Exec, readProcess } from "./rex"
+import type { RexEvents } from "./liveness"
+import { type Host, type RexEvent, createRex } from "../lib/rex/client"
+import { readProcess } from "./rex"
 import {
 	type RunMetadata,
 	getRun,
@@ -122,7 +123,7 @@ let reports: string[]
 
 let reporter: ProgramStatusReporter
 
-let eventLine: ((line: string) => void) | undefined
+let emitEvent: ((event: RexEvent) => void) | undefined
 
 let watcherStopped: boolean
 
@@ -146,7 +147,7 @@ let staged: Parameters<DeliveryService["stageCompletion"]>[0][]
 
 const envKeys = ["PI_CODING_AGENT_DIR", "PI_SUBAGENT_RUN_DIR", "REX_SESSION", "REX_BLOCK"]
 
-const exec: Exec = async (command, args, signal) => {
+const exec = async (command: string, args: string[], signal?: AbortSignal) => {
 	signal?.throwIfAborted()
 	expect(command).toBe("rex")
 
@@ -178,29 +179,39 @@ const exec: Exec = async (command, args, signal) => {
 		}
 	}
 
-	if (args[4] === "session.view") {
+	if (args[2] === "session.view") {
 		return {
 			code: 0,
 			stderr: "",
 			stdout: JSON.stringify({
+				revision: 1,
+				session_id: "session:parent",
 				windows: [
 					{
 						window_id: "window:parent",
-						layers: [{ layer_id: "layer:parent", kind: "tiled", blocks: [{ block_id: "block:parent" }] }],
+						layers: [
+							{
+								layer_id: "layer:parent",
+								kind: "tiled",
+								bounds: [0, 0, 1, 1],
+								layout: null,
+								blocks: [{ block_id: "block:parent" }],
+							},
+						],
 					},
 				],
 			}),
 		}
 	}
 
-	if (args[4] === "session.set_layer_state") {
-		expect(JSON.parse(args[5] ?? "{}")).toMatchObject({ state: "minimized" })
+	if (args[2] === "session.set_layer_state") {
+		expect(JSON.parse(args[3] ?? "{}")).toMatchObject({ state: "minimized" })
 
 		return { code: 0, stderr: "", stdout: JSON.stringify({ revision: nextBlockId }) }
 	}
 
-	if (args[4] === "session.set_block_label") {
-		const payload = z.object({ block_id: z.string(), label: z.string() }).parse(JSON.parse(args[5] ?? "{}"))
+	if (args[2] === "session.set_block_label") {
+		const payload = z.object({ block_id: z.string(), label: z.string() }).parse(JSON.parse(args[3] ?? "{}"))
 		const block = blocks.get(payload.block_id)
 
 		if (!block) throw new Error(`Block missing: ${payload.block_id}`)
@@ -211,8 +222,8 @@ const exec: Exec = async (command, args, signal) => {
 		return { code: 0, stderr: "", stdout: JSON.stringify({ revision: nextBlockId }) }
 	}
 
-	if (args[4] === "session.new_layer") {
-		const payload = launchRequestSchema.parse(JSON.parse(args[5] ?? "{}")).layout.block
+	if (args[2] === "session.new_layer") {
+		const payload = launchRequestSchema.parse(JSON.parse(args[3] ?? "{}")).layout.block
 		launches.push(payload.options)
 		await onLaunch?.(payload.options.command)
 		const blockId = `block:${++nextBlockId}`
@@ -225,8 +236,8 @@ const exec: Exec = async (command, args, signal) => {
 		}
 	}
 
-	if (args[4] === "block.close") {
-		const payload = closeRequestSchema.parse(JSON.parse(args[5] ?? "{}"))
+	if (args[2] === "block.close") {
+		const payload = closeRequestSchema.parse(JSON.parse(args[3] ?? "{}"))
 		const block = blocks.get(payload.block_id)
 
 		if (!block) throw new Error(`Block already closed: ${payload.block_id}`)
@@ -244,6 +255,8 @@ function unexpectedUI(): never {
 	throw new Error("Unexpected UI call in a headless test")
 }
 
+const host: Host = { exec: async (command, args, options) => exec(command, args, options?.signal) }
+
 beforeEach(() => {
 	savedArgv = process.argv
 	savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
@@ -255,7 +268,7 @@ beforeEach(() => {
 	vi.useFakeTimers()
 	tools = new Map()
 	toolDescriptions = new Map()
-	eventLine = undefined
+	emitEvent = undefined
 	watcherStopped = false
 	blocks = new Map()
 	nextBlockId = 0
@@ -333,14 +346,34 @@ function installTestParent(): void {
 				return messageIdSchema.parse(randomUUID())
 			},
 		},
-		((_session, line) => {
-			eventLine = line
-			watcherStopped = false
+		((_session, signal) => {
+			const queue: RexEvent[] = []
+			let wake = () => {}
 
-			return () => {
-				watcherStopped = true
+			watcherStopped = false
+			emitEvent = (event) => {
+				queue.push(event)
+				wake()
 			}
-		}) satisfies WatchRexEvents,
+
+			signal.addEventListener("abort", () => {
+				watcherStopped = true
+				wake()
+			})
+
+			return (async function* () {
+				while (!signal.aborted) {
+					const event = queue.shift()
+
+					if (event) {
+						yield event
+						continue
+					}
+
+					await new Promise<void>((resolve) => (wake = resolve))
+				}
+			})()
+		}) satisfies RexEvents,
 	)
 }
 
@@ -410,6 +443,26 @@ async function spawn(params: JsonObject = {}) {
 	const result = await call("agent_spawn", { prompt: "task", background: true, ...params })
 
 	return getRun(runHandleSchema.parse(result.handle))
+}
+
+const programStatusDone = {
+	name: "program_status_changed",
+	payload: { id: "", record: { state: "done", updated_at: "2026-11-24T00:00:00Z" }, reason: "report" },
+} as const
+
+const childExited = { name: "child_exited", payload: { exit_code: 0 } } as const
+
+function terminalEvent(blockId: string, event: typeof programStatusDone | typeof childExited): RexEvent {
+	return {
+		type: "session_event",
+		payload: {
+			session_id: "session:parent",
+			event: {
+				type: "block_event",
+				payload: { block_id: blockId, creator_name: "com.superlogical.terminal", ...event },
+			},
+		},
+	}
 }
 
 async function tick(ms = 0) {
@@ -1779,21 +1832,7 @@ test("widget liveness uses Rex events without treating OSC reports or exits as c
 	const run = await spawn()
 	await parent.emit("session_start", ctx)
 
-	const emit = (type: string, name?: string) =>
-		eventLine?.(
-			JSON.stringify({
-				type: "session_event",
-				payload: {
-					session_id: "session:parent",
-					event: {
-						type,
-						payload: { block_id: run.blockId, name, payload: { id: "", record: { state: "done" } } },
-					},
-				},
-			}),
-		)
-
-	emit("block_event", "program_status_changed")
+	emitEvent?.(terminalEvent(run.blockId, programStatusDone))
 	let inspections = 0
 	onProcess = () => {
 		inspections++
@@ -1806,7 +1845,7 @@ test("widget liveness uses Rex events without treating OSC reports or exits as c
 	expect(inspections).toBe(1)
 	expect(widgets.at(-1)?.join()).toContain(":starting")
 	expect(staged).toHaveLength(0)
-	emit("block_event", "child_exited")
+	emitEvent?.(terminalEvent(run.blockId, childExited))
 	await tick(0)
 	expect(widgets.at(-1)).toBeUndefined()
 	expect(inspections).toBe(1)
@@ -1819,21 +1858,7 @@ test("an active wait reuses liveness observations but notices a Rex exit", async
 	const run = await spawn()
 	await parent.emit("session_start", ctx)
 
-	const emit = (name: string) =>
-		eventLine?.(
-			JSON.stringify({
-				type: "session_event",
-				payload: {
-					session_id: "session:parent",
-					event: {
-						type: "block_event",
-						payload: { block_id: run.blockId, name },
-					},
-				},
-			}),
-		)
-
-	emit("program_status_changed")
+	emitEvent?.(terminalEvent(run.blockId, programStatusDone))
 	let inspections = 0
 	onProcess = () => {
 		inspections++
@@ -1843,7 +1868,8 @@ test("an active wait reuses liveness observations but notices a Rex exit", async
 
 	for (let i = 0; i < 6; i++) await tick(500)
 	expect(inspections).toBe(1)
-	emit("child_exited")
+	emitEvent?.(terminalEvent(run.blockId, childExited))
+	await tick(0)
 	await tick(500)
 	expect(await waiting).toMatchObject({ status: "error", error: `${run.handle} exited before finishing` })
 	expect(inspections).toBe(1)
@@ -2132,7 +2158,7 @@ test("missing blocks mean exited, but connection failures stay unknown and don't
 		]),
 	)
 	blocks.delete(failed.blockId)
-	expect(await readProcess(exec, failed.blockId)).toMatchObject({ exists: false, alive: false })
+	expect(await readProcess(createRex(host), failed.blockId)).toMatchObject({ exists: false, alive: false })
 	await expect(call("agent_send", { handle: failed.handle, message: "no" })).rejects.toThrow("not running")
 })
 
