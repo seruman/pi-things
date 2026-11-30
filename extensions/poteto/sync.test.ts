@@ -86,7 +86,7 @@ test("sync vendors into the extension, preserves the adapter, and is repeatable"
 	expect(readFileSync(join(h.destination, "ADAPTER.md"), "utf8")).toBe("Local adapter: keep me\n")
 })
 
-test("sync still detects collisions between the gated pack and ordinary skills", () => {
+test("sync still detects collisions between the vendored pack and ordinary skills", () => {
 	const h = fixture()
 	h.write("skills/sample/SKILL.md", "---\nname: sample\ndescription: Existing skill\n---\n# Sample\n")
 	const result = h.sync()

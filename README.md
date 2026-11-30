@@ -11,7 +11,7 @@ Me just prompting the shit out of LLMs to create things I want in pi.
 - `/split-fork` — clone the current active branch into a new terminal split
 - `/split-handoff <goal>` — open a focused handoff as an editable draft in a fresh, parent-linked split; its first turn performs read-only orientation and waits for approval
 - `/goal`
-- [poteto](./extensions/poteto/README.md) — toggle the vendored pstack skill pack and automatic mode instructions
+- [poteto](./extensions/poteto/README.md) — register the vendored pstack skills
 - `/comment`
 - `/mdreview <file>`, `/mdreview-last`, `/mdreview-pick` — review a Markdown file, the agent's last message, or one you pick from the branch in mdreview in a Rex floating layer; what you send with `:wq` becomes the next message. Runs `mdreview` from `PATH`, or `MDREVIEW_BIN` when set
 - skills:
