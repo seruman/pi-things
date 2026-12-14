@@ -8,16 +8,18 @@ A skill exists to wrangle determinism out of a stochastic system. **Predictabili
 
 **Bold terms** are defined in [`GLOSSARY.md`](GLOSSARY.md); look them up there for the full meaning.
 
+When creating or revising a skill, read [`AUTHORING.md`](AUTHORING.md) for the practical Pi workflow: source/provenance, portable frontmatter, resource paths, safety boundaries, and behavioral validation. It incorporates the useful authoring mechanics from Warp's `update-skill` without a second overlapping entry point.
+
 ## Invocation
 
 Two choices, trading different costs:
 
 - A **model-invoked** skill keeps a **description**, so the agent can fire it autonomously _and_ other skills can reach it (you can still type its name too). It contributes to **context load** — the description sits in the window every turn. Mechanics: omit `disable-model-invocation`, and write a model-facing description with rich trigger phrasing ("Use when the user wants…, mentions…").
-- A **user-invoked** skill strips the description from the agent's reach: only you, typing its name, can invoke it — and no other skill can. Zero context load, but it spends **cognitive load**: _you_ are the index that must remember it exists. Mechanics: set `disable-model-invocation: true`; the `description` becomes human-facing — a one-line summary, trigger lists stripped.
+- A **user-invoked** skill is omitted from Pi's automatic skill-selection prompt. It spends **cognitive load**: _you_ are the index that must remember it exists. Mechanics: set `disable-model-invocation: true`; retain the required `description` as a human-facing summary. This is a discovery choice, not an access-control boundary: an explicitly linked reference can still be read.
 
 Pick model-invocation only when the agent must reach the skill on its own, or another skill must. If it only ever fires by hand, make it user-invoked and pay no context load.
 
-When user-invoked skills multiply past what you can remember, that piled-up cognitive load is cured by a **router skill**: one user-invoked skill that names the others and when to reach for each.
+When user-invoked skills multiply past what you can remember, a **router skill** can provide one explicit entry point, naming the others and linking their files with conditions for when to read them.
 
 ## Writing the description
 

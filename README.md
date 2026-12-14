@@ -18,8 +18,9 @@ Me just prompting the shit out of LLMs to create things I want in pi.
   - [git-hunks](./skills/git-hunks/SKILL.md)
   - [git-wt](./skills/git-wt/SKILL.md)
   - [rex](./skills/rex/SKILL.md)
-  - [sumocli](./skills/sumocli/SKILL.md)
+  - [verifiable-code](./skills/verifiable-code/SKILL.md) — specifications, verification ledgers, and mutation-tested checks
   - [Matt Pocock skills](./skills/matt-pocock/README.md)
+  - [Warp common skills, adapted for Pi](./skills/warpdotdev/README.md) — PR descriptions, conflict resolution, councils, CI diagnosis, offline readouts/walkthroughs, and skill evaluation
 
 ## Install
 

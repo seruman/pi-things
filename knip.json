@@ -14,6 +14,11 @@
     "extensions/model-router/index.ts",
     "extensions/*/fixtures/*.ts"
   ],
-  "ignore": ["extensions/poteto/vendor/**", "tools/oxlint/**", "extensions/lib/rex/generated.ts"],
+  "ignore": [
+    "extensions/poteto/vendor/**",
+    "tools/oxlint/**",
+    "extensions/lib/rex/generated.ts",
+    "skills/warpdotdev/pr-walkthrough/assets/d3.min.js"
+  ],
   "ignoreBinaries": ["rex"]
 }
